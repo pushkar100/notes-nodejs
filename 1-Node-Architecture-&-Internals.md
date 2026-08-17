@@ -2483,5 +2483,1125 @@ server.listen(3000, () => {
 });
 ```
 
+## NodeJS Internals
+
+### Libuv overview
+
+Libuv is the **I/O** library for Node
+* Any I/O from Node always goes through Libuv that comes packaged with Node
+* I/O means:
+	* Polling for I/O events (Ex: epoll/kqueue)
+	* Networking
+	* File operations
+* It is ***cross-platform*** i.e every kernel does I/O differently and Libuv standardizes that and supports multiple major platforms (Built on a `C/C++` stack). Hence, popular!
+
+Libuv **components**:
+1. **Network I/O**: Contains networking utilities (Ex: TCP, UDP, TTY, Pipe, ...)
+	* TTY is an I/O interface for the screen (TeleTYpewriter)
+	* All these utilities are supported by a common platform called **`uv__io_t`** that abstracts away the kernel-specific libraries such as `epoll` (Linux) / `kqueue` (Mac/BSD) / `event_ports` (Solaris) and uses these based on the OS. For windows, the `IOCP` utility is akin to `epoll` in Linux
+2. **File I/O**: This is responsible for file operations
+3. **DNS**: This is responsible for DNS operations
+4. **User Code**: This is responsible for executing some user code directly on the kernel
+
+**Note**: Each of the 3: File I/O, DNS, and User Code use a *common* **Thread Pool** in **Libuv**
+* Each of these use a thread from the thread pool while waiting on file R/W, DNS, etc. *This Libuv thread is **blocked** during the entire I/O it performs*
+* This is how the Node ***main thread*** stays ***unblocked*** during I/O until data becomes available (***Important***!)
+	* *Hence, Libuv simulates asynchronous I/O by keeping its own thread blocked and not blocking Node's main thread!*
+* **Drawbacks**: If there are *multiple concurrent* file reads or Network I/O operations then the thread pool is exhausted and can cause delays in the I/O operations for Node
+
+*(There is a new Non-blocking File I/O called **IOURing** in Linux but it is not popular yet. This will not be a blocking Libuv thread if used instead of say, epoll)*
+
+**I/O event loop** of Libuv:
+* Has an almost 1:1 mapping with Node's event loop
+* Almost every phase executes a Libuv phase and a Node phase
+
+Libuv **thread pool**:
+* Default pool size is **`4`**
+* Configurable via `UV_THREADPOOL_SIZE`: Recommended to not go more than number of cores on system for thread pool size (has a negative effect on parallel execution)
+* Available only for **(1)** File I/O **(2)** DNS and **(3)** User Code operations
+
+```
+Node.js Main Thread (V8)
+  │
+  └── Libuv Event Loop
+        │
+        ├── 1. Non-Blocking I/O (Network, Sockets, TTY)
+        │      └── uv__io_t -> OS Polling (epoll / kqueue / IOCP)
+        │
+        └── 2. Blocking I/O (File system, DNS lookup, Crypto)
+               └── Libuv Thread Pool (4 Workers) -> Synchronous OS Calls
+```
+
+```
+ [ Node.js Main Thread (V8) ]
+             |
+       [ Event Loop ]
+             |
+   +---------+---------+
+   |                   |
+   v                   v
+[ Network I/O ]   [ Blocking I/O ]
+(TCP, HTTP, UDP)  (File, DNS, Crypto)
+   |                   |
+   v                   v
+[ uv__io_t ]      [ Thread Pool ]
+(epoll / kqueue)  (4 Worker Threads)
+   |                   |
+   +---------+---------+
+             |
+             v
+        [ OS Kernel ]
+```
+
+**Takeaways**: Node, through Libuv, supports async I/O ops!
+
+### Network IO
+
+#### Understanding "sockets"
+
+A **socket** is an ***endpoint*** for sending and receiving ***data*** across a computer network (**TCP socket**)
+
+**Real world analogy**: To understand it intuitively, think of a telephone system:
+* The **IP address** is the street address of a large office building
+* The **Port number** is the specific room or extension number inside that building
+* The **Socket** is the actual **telephone handset and cable** plugged into that room. It is the software interface through which a program talks and listens to the outside world
+
+**Why Sockets Are Represented as "File Descriptors"**: In Unix and Linux systems, the core design philosophy is: **"Everything is a stream of bytes (everything is a file)"**
+
+When your program reads from a file on a hard drive, reads user input from a terminal, or receives data over the internet, the operating system wants your program to interact with all of them using the *exact same generic system calls*: `read()`, `write()`, and `close()`
+
+```
+User Application
+       │
+       ├── write(fd, buffer) ──┐
+       └── read(fd, buffer)  ──┤
+                               │
+                ┌──────────────▼──────────────┐
+                │  Process File Descriptor    │
+                │  Table:                     │
+                │   fd 0 -> stdin (Keyboard)  │
+                │   fd 1 -> stdout (Terminal) │
+                │   fd 2 -> stderr            │
+                │   fd 3 -> /var/log/app.log  │
+                │   fd 4 -> Network Socket ───┼──► [OS TCP/IP Stack] ──► [NIC Card]
+                └─────────────────────────────┘
+```
+
+* **What a File Descriptor (`fd`) is:** An integer index (like `3`, `4`, `5`) pointing to a table inside the OS kernel for your running process.
+    
+* **The Benefit:** Your application does not need to know how network cards, Ethernet frames, packet retransmissions, or TCP checksums work. You simply `write(fd, "hello")` and the kernel network subsystem packages that data into TCP packets and pushes it onto the wire
+
+* **Listening Socket (The Switchboard):** Sits on Port 80, answers the incoming call (TCP handshake), and immediately transfers the caller to a private line. It never talks data.
+    
+* **Connected Socket (The Private Line):** A new socket spawned on the server just for that caller. This is where actual reading and writing happens.
+    
+* **Client Socket (Your Phone):** The socket on your computer making the outbound call
+
+```
+1. Client dials Server:80 ──> [ Listening Socket ] (Answers door)
+                                     │
+                             (Spawns new line)
+                                     │
+2. Client talks directly  ──> [ Connected Socket ] (Exchanges data)
+```
+
+**Can a socket do both?**: **No.** If the switchboard operator stayed on the line chatting with one customer, no one else could call into the company
+
+**How 1,000 clients share Port 80 without mixing up:**
+* The server identifies each connection by the pair: `[Your IP + Your Port] <---> [Server IP + Port 80]`
+* Since every caller has a different IP or port number, every connection is unique
+
+#### I/O working in Node
+
+* **Client side**: Create a socket connection on the client
+* **Server side**: Create an accepting connection on the "listening socket"
+* **Both sides**: Read and Write data from and to connections, respectively
+
+Creating a (*client*) socket: **`new net.Socket();`** (Need to import the `net` module, built-in)
+
+Creating a listening server socket: **`server  =  net.createServer(() => {}).listen(port);`**
+
+How it works:
+1. *Server*: A *listening socket* is created. Host + Port combo (Ex: `10.0.0.2:80`) is defined with a file descriptor assigned (Ex: `19`)
+	* Once we start listening, the **`serverSocket.on("listening")`** callback is fired!
+2. *Client*: On the client side, a connection socket is created to communicate with the server (Host + Port + FD). **`clientSocket.connect()`**
+3. *Server*: On the server side, this connection is mapped to a connection socket (Host + Port + FD) *(**Note**: The listening socket cannot be the connecting socket for data, hence passed off to a new socket)*
+	* This fires `clientSocket.on("connect")` on the client and **`serverSocket.on("connection")`**
+	* What happens internally before these events are fired? **The TCP 3-way handshake**
+	* If more clients connect, a *connection socket* is opened on the server side for *each* of the clients! Listening socket always remains the *same* just one, for that port.
+4. *Both sides*: Can read and write data. Read event is abstracted into **`socket.on("data")`** and Write into **`socket.write`**
+	* Internally, the Libuv utility like epoll / kqueue is preparing the socket, and later it waits to read/write data, and close the connection. This preparation is happening in the Idle-Prepare phase of the event loop.
+
+In Node, we do not need to list the file descriptors we want to identify the connection for, read from or write to. This happens at the Kernel (specifically Libuv's epoll/kqueue level) and is abstracted away from us.
+
+Closing a socket connection: **`socket.destroy()`**
+
+```
+CLIENT                                                SERVER
+===================================================================================
+
+1. SETUP:
+                                                      server.listen(80)
+                                                      [ Listening Socket (FD: 19) ]
+                                                      └─► server.on("listening")
+
+-----------------------------------------------------------------------------------
+2. CONNECT (TCP 3-Way Handshake):
+
+   client.connect(10.0.0.2:80)
+   [ Client Socket (FD: 5) ] ── (TCP Handshake) ────► [ Listening Socket (FD: 19) ]
+                                                                   │
+                                                           (Spawns new FD)
+                                                                   │
+                                                                   ▼
+                                                      [ Connected Socket (FD: 20) ]
+
+   └─► client.on("connect")                           └─► server.on("connection")
+
+-----------------------------------------------------------------------------------
+3. DATA TRANSFER (Libuv / epoll polling):
+
+   socket.write("data")      ═══════════════════════► [ Connected Socket (FD: 20) ]
+                                                      └─► socket.on("data")
+
+   socket.on("data")         ◄═══════════════════════ socket.write("reply")
+
+-----------------------------------------------------------------------------------
+4. CLOSE:
+
+   socket.destroy()          ───────────────────────► socket.destroy()
+```
+
+Ex: Client connection
+```js
+const net = require("net"); // The built-in module to use
+const client = new net.Socket(); // Create a client socket
+
+// connect to a server that exists (this is example.com)
+// connect, write and close, 10 seconds apart each
+setTimeout(connect, 0);
+setTimeout(write, 10000);
+setTimeout(close, 20000);
+
+function connect() {
+  //once a connection is created, epoll will be waited on IO (reads and writes)
+  client.connect(53, "8.8.8.8", () =>
+    console.log("Connected to server at 8.8.8.8:53"),
+  );
+
+  client.on("data", (data) => console.log("got some data: " + data.toString()));
+}
+
+function write() {
+  //before this happens we need to check
+  //if the socket is ready to be written to
+  console.log("write initiated");
+  client.write("something...");
+}
+
+function close() {
+  console.log("close event...");
+  client.destroy();
+}
+```
+```bash
+# output
+Connected to server at 8.8.8.8:53
+write initiated
+close event...
+```
+
+Ex: Server connection
+```js
+const net = require("net");
+const client = new net.Socket(); // Create a client
+
+let server;
+
+//connect to the server that exists (this is example.com)
+//connect, listen,  write, close 10 seconds apart each
+setTimeout(listen, 0);
+setTimeout(connect, 10000);
+setTimeout(write, 20000);
+setTimeout(close, 30000);
+
+function listen() {
+  //a listening socket is created
+  server = net.createServer(() => {}).listen(8080);
+  server.on("listening", () => console.log("server created."));
+  server.on("connection", (connection) =>
+    console.log(`new connection! ${connection.remotePort}`),
+  );
+  //when a connection is accepted a new connection is created (the server side connection)
+}
+
+function connect() {
+  //a socket connection is created (client)
+  client.connect(8080, "127.0.0.1", () =>
+    console.log(`Connected to server at ${"127.0.0.1"}:${8080}`),
+  );
+  client.on("data", (data) => console.log("got some data" + data.toString()));
+}
+
+function close() {
+  console.log("close initiated...");
+  client.destroy();
+  //destroy server, otherwise, will keep polling for connections
+  server.close();
+}
+
+function write() {
+  console.log("write initiated");
+  client.write("something..");
+}
+```
+```bash
+# output
+server created.
+new connection! 65177
+Connected to server at 127.0.0.1:8080
+write initiated
+close initiated...
+```
+
+### File IO
+
+#### `readFile` (Aysnchronous)
+
+* This operation schedules a read for the **Poll phase** i.e It is an I/O callback
+* It occurs asynchronously i.e I/O event occurs in the Poll phase and then the I/O callback is executed (in the same poll phase if ready or in a subsequent iteration when ready)
+* Reading a file this way **(1)** Can take long for a large file, and **(2)** Errors out for a really large file (>2GB). Reason: It opens, ***reads the entire file***, and closes the file
+* Sometimes, it may keep the file open for performance reasons (Ex: reading it over and over again)
+* There is a cost to opening a file by path:
+	* The file path needs to be resolved each time!
+	* To avoid this cost for repeated opens, we can ***open it via a file descriptor (FD) instead of a path***
+		* FD is available as the return value when you open a file for the first time using the path
+		* Much faster, avoids file path lookups
+
+*Note*: 
+* Opening a non-existent file errors out immediately i.e synchronously (Ex: If you open a non-existent file in the Initial phase then its callback is executed immediately with its error object available as argument)
+* ***Gotcha***: It is possible that file was read in the I/O event of the poll phase but not marked ready so the callback for the read was executed in a later iteration when it was deemed ready
+* ***Gotcha***: Whether reading files synchronously or asynchronously, the ***OS may choose to read the file from its cache*** (Ex: It has pages cached from previous reads). Use the `rs+` flag to read it bypassing the cache
+* **`writeFile`** also works similarly
+
+How does it work ***internally*** in **Libuv**?
+* File I/O executes on a Libuv thread 
+* This thread is blocked until the entire file is read but the main thread (of Node) remains unblocked
+* The thread is chosen from a list in the Libuv "thread pool" (also shared by DNS and User Code ops) and by default the list size is 4. It can be controlled by configuring `UV_THREADPOOL_SIZE`
+	* Ex: `~$ UV_THREADPOOL_SIZE=8 node myScript.js`
+
+#### `readFileSync` (Blocking)
+
+* Executes right then and there i.e synchronous, ***blocks everything on main thread***
+	* If executed in the Initial phase, it blocks it before proceeding *(watch out!)*
+	* If executed in the Timer phase, it blocks it before proceeding
+	* If executed in the Poll phase, it blocks it before proceeding, ...
+* Once read is done, data is returned
+* **`writeFileSync`** also works similarly
+
+```
+========================================================================================
+1. fs.readFileSync()  [ SYNCHRONOUS / BLOCKING ]
+========================================================================================
+
+  [ Main JS Thread ] ─────── (Read Request) ───────► [ OS Kernel / Disk ]
+  [ *** FROZEN *** ] ◄────── (Returns Buffer) ────── [ (Reads entire file) ]
+
+  * Blocks the Event Loop immediately regardless of the active phase (Timer, Poll, etc.).
 
 
+========================================================================================
+2. fs.readFile()  [ ASYNCHRONOUS / NON-BLOCKING ]
+========================================================================================
+
+  [ Main JS Thread ]
+          │
+          │ 1. Dispatches read task
+          ▼
+  +────────────────────────────────────────────────────────────────────────────────────+
+  |                                 LIBUV THREAD POOL                                  |
+  |                                (Default: 4 Threads)                                |
+  |                                                                                    |
+  |   [ Worker Thread ] ───── 2. Synchronous Read ─────► [ OS Disk / Page Cache ]      |
+  |   (Thread is blocked) ◄── 3. Data Loaded into RAM ── (Bypass cache? Use 'rs+')     |
+  +───────────────────────────────────────┬────────────────────────────────────────────+
+                                          │
+                                          │ 4. Push I/O completion event
+                                          ▼
+                                 [ Poll Phase Queue ]
+                                          │
+  [ Main JS Thread ] ◄────────────────────┘
+  (Picks up and executes `callback(err, data)` in Poll Phase)
+```
+
+```js
+const fs = require("fs");
+
+//done in the initial phase blocks main thread
+console.log("Start initial phase")
+console.log("--About to read file sync")
+console.log("--Result of sync read " + fs.readFileSync(__filename, 'utf-8').length);
+console.log("--Finished reading file sync")
+console.log("--About to read file async")
+
+fs.readFile(__filename, 'utf-8', (err,data)=> 
+    console.log("--result of async read " + data.length));
+console.log("--Finished reading file async")
+
+//schedule to timer phase
+setTimeout( ()=> {
+    console.log("----From timer About to read file sync")
+    console.log("----Result of sync read " + fs.readFileSync(__filename, 'utf-8').length);
+    console.log("----From timer Finished reading file sync")
+    console.log("----From timer About to read file async")
+    fs.readFile(__filename, 'utf-8', (err,data)=> 
+        console.log("----From timer result of async read " + data.length));
+    console.log("----From timer Finished reading file async")
+} , 1);
+
+for (let i = 0; i < 1000000; i++);
+console.log("End initial phase")
+```
+```bash
+# output
+Start initial phase
+--About to read file sync
+--Result of sync read 1067
+--Finished reading file sync
+--About to read file async
+--Finished reading file async
+End initial phase
+----From timer About to read file sync
+----Result of sync read 1067
+----From timer Finished reading file sync
+----From timer About to read file async
+----From timer Finished reading file async
+--result of async read 1067
+----From timer result of async read 1067
+```
+
+Ex: With file descriptor (FD)
+```js
+const fs = require("fs");
+
+const fd = fs.openSync(__filename, 'rs+')
+console.log("file descriptor " + fd)
+console.log(fs.readFileSync(fd, 'utf-8').length)
+fs.closeSync(fd);
+```
+```bash
+# output
+file descriptor 11
+1801
+```
+
+#### File streams
+
+File streams in Node allow us to read large files!
+* Remember: Reading large files in `readFile` was slow or would simply error out (if too large)!
+* Node provides File streams:
+	* A *fixed block of memory* is assigned for the read (or write) (`fs.createReadStream(<path>)`)
+	* A part of the file content is placed in it as a ***"chunk"*** to be read
+	* The script reads the chunk that is available which *clears it out* from the fixed block of memory (`.on("data")`)
+	* The "next chunk" of the file is placed onto the fixed block of memory and so on; read cycle repeats
+	* Once the stream ends i.e file has been read completely, it notifies the Node program back (`.on("end")`)
+
+*Takeaway*: Too large a file to read? Use streams!
+
+```
+[ Large File on Disk (e.g., 5 GB) ]
++--------------------------------------------------------------------+
+|  Chunk 1  |  Chunk 2  |  Chunk 3  |  Chunk 4  | ... | Chunk N (EOF) |
++-----+-----------+-----------+-----------------------------+--------+
+      │           │           │                             │
+      │ 1st Read  │ 2nd Read  │ 3rd Read                    │ Final Read
+      ▼           ▼           ▼                             ▼
++────────────────────────────────────────────────────────────────────+
+|             Fixed-Size Memory Buffer (Default: 64 KB)              |
+|                    [ Single Chunk in RAM ]                         |
++──────────────────────────────────┬─────────────────────────────────+
+                                   │
+                      .on("data", chunk)
+                                   │
+                                   ▼
+                    [ Main JavaScript Execution ]
+                    * Chunk processed
+                    * Memory cleared for next chunk
+                                   │
+                                   │ (All chunks processed)
+                                   ▼
+                            .on("end")
+```
+
+Example:
+```js
+const fs = require("fs");
+
+const p = "/Users/pushkar/Downloads/movie_1080.mp4";
+
+const stream = fs.createReadStream(p);
+
+stream.on("data", (chunk) => {
+  console.log("Chunk:", chunk.length); // Process each chunk
+});
+
+stream.on("end", () => {
+  console.log("File reading completed.");
+});
+
+stream.on("error", (err) => {
+  console.error("Error reading file:", err);
+});
+```
+```bash
+# output
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+Chunk: 65536
+...
+...
+Chunk: 5720
+File reading completed.
+```
+
+#### File flags
+
+```
++-------------------------------------------------------------------------------+
+|                         NODE.JS FS FLAG ANATOMY                               |
+|                                                                               |
+|   [ Base Mode ]         [ Dual Mode ]       [ Exclusive ]     [ Synchronous ] |
+|   'r' : Read            '+' : Read + Write  'x' : Fail if     's' : Direct to |
+|   'w' : Write/Truncate                            exists            disk (WAL)|
+|   'a' : Append                                                                |
++-------------------------------------------------------------------------------+
+```
+
+| Flag   | Mode                | If File Exists | If File Missing | Behavior                                  |
+| :----- | :------------------ | :------------- | :-------------- | :---------------------------------------- |
+| `r`    | Read                | Opens          | Throws `ENOENT` | Read-only; cursor at start                |
+| `r+`   | Read / Write        | Opens          | Throws `ENOENT` | Read and write; preserves content         |
+| `rs+`  | Read / Write (Sync) | Opens          | Throws `ENOENT` | Synchronous mode; bypasses OS cache        |
+| `w`    | Write               | Truncates (0B) | Creates file    | Write-only; overwrites from beginning     |
+| `wx`   | Write (Exclusive)   | Throws `EEXIST`| Creates file    | Fails if exists; atomic creation          |
+| `w+`   | Read / Write        | Truncates (0B) | Creates file    | Read and write; overwrites from beginning |
+| `wx+`  | Read / Write (Excl) | Throws `EEXIST`| Creates file    | Fails if exists; read and write           |
+| `a`    | Append              | Opens at EOF   | Creates file    | Write-only; writes forced to EOF          |
+| `ax`   | Append (Exclusive)  | Throws `EEXIST`| Creates file    | Fails if exists; appends to EOF           |
+| `a+`   | Read / Append       | Opens at EOF   | Creates file    | Reads from start; writes forced to EOF    |
+| `ax+`  | Read / Append (Excl)| Throws `EEXIST`| Creates file    | Fails if exists; reads & appends          |
+| `as`   | Append (Sync)       | Opens at EOF   | Creates file    | Synchronous append directly to disk       |
+| `as+`  | Read / Append (Sync)| Opens at EOF   | Creates file    | Synchronous read & append directly to disk|
+
+### HTTP
+
+*Hyper Text Transfer Protocol* (HTTP) is an application level protocol that ***sits on top of TCP*** i.e the same TCP socket we created earlier (above).
+* Node implements the HTTP client and the HTTP server
+* It works on **request** and **response** model
+	* What this means is TCP does the socket connection, i.e you can pass N/W packets with acknowledgement, but it is a free-form communication. Neither is expected to reply back and in a particular way. HTTP adds structure to that communication: Every request the client sends must contain a response back from the server!
+* Node supports **HTTP v1.1** (`http` module) and **HTTP v2** (`http2` module)
+
+**Node.js does not yet have stable, out-of-the-box support for HTTP/3 in core**, though it is available in an **experimental state**
+
+#### HTTP request 
+
+Overview of the HTTP request structure:
+```
++------------------------------------------+
+| METHOD  /path  HTTP/VERSION              |  -> Request Line (Action)
++------------------------------------------+
+| Key: Value                               |  -> Headers (Metadata)
+| Key: Value                               |
++------------------------------------------+
+|                                          |  -> Empty Line (Separator)
++------------------------------------------+
+| Body Data (Optional)                     |  -> Payload (e.g., JSON)
++------------------------------------------+
+```
+
+1. **Request Line:** What action to take (e.g., `POST /api/users HTTP/1.1`)
+2. **Headers:** Metadata for the server (e.g., `Host: site.com`, `Content-Type: application/json`)
+3. **Empty Line:** A blank line that tells the parser headers are finished
+4. **Body:** The actual data being sent (JSON, form data, or raw bytes)
+
+#### HTTP response
+
+Overview of the HTTP response structure:
+```
++------------------------------------------+
+| HTTP/VERSION  STATUS_CODE  REASON        |  -> Status Line (Result)
++------------------------------------------+
+| Key: Value                               |  -> Headers (Metadata)
+| Key: Value                               |
++------------------------------------------+
+|                                          |  -> Empty Line (Separator)
++------------------------------------------+
+| Body Data (Optional)                     |  -> Payload (e.g., JSON/HTML)
++------------------------------------------+
+```
+
+1. **Status Line:** The result of the request (e.g., `HTTP/1.1 200 OK` or `HTTP/1.1 404 Not Found`)
+2. **Headers:** Metadata from the server (e.g., `Content-Type: application/json`, `Set-Cookie: session=xyz`)
+3. **Empty Line:** A blank line that signals headers are finished and the body begins
+4. **Body:** The returned data sent back to the client (JSON payload, HTML file, image, or raw bytes)
+
+#### HTTP 1.1 Pipelining
+
+HTTP pipelining optimizes network latency by allowing a *client to send multiple HTTP requests over a **single persistent TCP connection** back-to-back without waiting for each individual response before sending the next*
+
+```
+Sequential (Standard Keep-Alive)            Pipelining (HTTP/1.1)
+
+Client                    Server            Client                    Server
+  |                         |                 |                         |
+  |--- Request 1 ---------->|                 |--- Request 1 ---------->|
+  |                         |                 |--- Request 2 ---------->| (No wait)
+  |<-- Response 1 ----------|                 |--- Request 3 ---------->|
+  |                         |                 |                         |
+  |--- Request 2 ---------->|                 |<-- Response 1 ----------|
+  |                         |                 |<-- Response 2 ----------| (FIFO order)
+  |<-- Response 2 ----------|                 |<-- Response 3 ----------|
+  v                         v                 v                         v
+       High Idle Wait Time                          Overlapped RTT
+```
+
+Benefits:
+* **Persistent Connection (`Keep-Alive`)**: Reuses a single TCP connection, skipping repeated network handshakes and TLS setups
+* **Zero Idle Wait Time**: Sends requests back-to-back immediately without waiting for previous responses to arrive
+* **Strict Order (FIFO):** The server must return responses in the exact order the requests were received
+
+The Limitation: **Head-of-Line (HOL) Blocking**
+* While pipelining optimizes request transmission, it introduces Head-of-Line Blocking on responses:
+* If Request 1 requires a slow database query, Responses 2 and 3 must wait in line behind it on the server—even if their processing finished instantly
+* **Important**: Due to HOL blocking and middlebox/proxy caching bugs, web browsers largely **disabled pipelining by default in favor of opening 6 parallel TCP connections**, which eventually led to true stream multiplexing in HTTP/2
+
+#### Client HTTP request
+
+Use **`http.request`** to send a request: `http.request("http://example.com", { method:  "GET" });`
+
+When Node is acting the *client-side* (sending requests), the `http.Agent` module is responsible for maintaining a **pool of connections** to reuse ***per host***.
+* It *queues* up requests and whenever a connection becomes availables, it uses it
+* There is always an httpAgent used for request! Even when we do not explicitly create one, the **global `http.Agent`** is used!
+
+```
+Incoming Outgoing Requests (Req 1, Req 2, Req 3, Req 4...)
+                       │
+                       ▼
++-----------------------------------------------+
+|             http.Agent (Per Host)             |
+|                                               |
+|  [ Request Queue ]                            |
+|    └─ Req 3, Req 4 (waiting for a free slot)  |
+|                                               |
+|  [ Connection Pool ] (maxSockets)             |
+|    ├─ Socket 1 ─── (busy with Req 1) ───┐     |
+|    └─ Socket 2 ─── (busy with Req 2) ───┤     |
++-----------------------------------------│-----│
+                                          ▼     ▼
+                               Target Host / Server
+```
+
+#### Handling a response on the client
+
+Here is how a response from a server and its data is handled by a Node HTTP client:
+1. On the **"response"** event, we get a **readable stream**
+	* This event's callback receives a `response` object as the argument
+	* Node writes the response headers and status (immediately available on this event) *but not the body*
+	* Why stream? Because we can get large payloads in the response which cannot be read in one go. For files, we may at least know the size of the file and use streams only if it is big but with N/W calls there is no way to know
+2. Once the response comes in and we query for the data i.e the **"data"** event, the "chunks" of data are readable in the callback for it (Set the encoding to `utf-8` to read it as Unicode 8-bit text)
+
+```
+Client (Node.js)                                              Server
+  │
+  │── 1. req.write() + req.end() ───────────────────────────────>│
+  │      (Closes request stream; signals request is ready)       │
+  │                                                              │
+  │<─ 2. 'response' event fires ─────────────────────────────────│
+  │      • Status & Headers parsed and immediately accessible    │
+  │      • 'res' is passed as a Readable Stream for the body     │
+  │                                                              │
+  │<─ 3. res.on('data', chunk => ...) ───────────────────────────│
+  │      • Body bytes arrive in incremental chunks (Buffers)     │
+  │                                                              │
+  │<─ 4. res.on('end', () => ...) ───────────────────────────────│
+  │      • Entire response body is completely received           │
+  ▼                                                              ▼
+```
+
+**Note**: Once a request has been set and the event handlers created (for response & data), we must end the request with **`req.end()`**! Else, Node will not know when to send the request (ExpressJS Framework abstracts all this away)
+* **What `req.end()` actually does:** Node sends request headers as soon as you initiate the request or call `req.write()`. Calling `req.end()` signals that **no more data will be written to the request body**, allowing Node to send the final framing/EOF and flush the socket.
+
+Examples:
+```js
+const http = require("node:http");
+const req = http.request("http://example.com", { method: "GET" });
+
+req.on("response", (res) => {
+  console.log("headers:", res.headers);
+  console.log("status code:", res.statusCode);
+  //set the encoding
+  res.setEncoding("utf-8");
+  res.on("data", (data) => console.log("some data" + data));
+});
+
+req.end(); // must call it to actually send the request (end the steream //we will discuss this more on the stream lecture)
+let x = req.getHeaders();
+console.log("Request headers obivously already available:\n", x);
+```
+```bash
+# output
+Request headers obivously already available:
+ [Object: null prototype] { host: 'example.com' }
+headers: {
+  date: 'Mon, 17 Aug 2026 17:00:36 GMT',
+  'content-type': 'text/html',
+  'transfer-encoding': 'chunked',
+  connection: 'keep-alive',
+  server: 'cloudflare',
+  'last-modified': 'Wed, 12 Aug 2026 20:17:18 GMT',
+  allow: 'GET, HEAD',
+  'accept-ranges': 'bytes',
+  age: '7',
+  'cf-cache-status': 'HIT',
+  'cf-ray': 'a2ca3c668ed49fa4-SIN'
+}
+status code: 200
+some data<!doctype html><html lang="en"><head><title>Example Domain</title><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{background:#eee;width:60vw;margin:15vh auto;font-family:system-ui,sans-serif}h1{font-size:1.5em}div{opacity:0.8}a:link,a:visited{color:#348}</style></head><body><div><h1>Example Domain</h1><p>This domain is for use in documentation examples without needing permission. Avoid use in operations.</p><p><a href="https://iana.org/domains/example">Learn more</a></p></div></body></html>
+```
+
+**Note**: Node HTTP request can accept either a string path or a **URL object**
+* Strings need to be parsed and decoded which could take time
+* URL objects are faster to read. Matters at scale (Ex: millions of requests)
+
+Example of using a URL object:
+```js
+const http = require("node:http");
+const url = new URL("http://example.com"); // URL object creation
+
+const req = http.request(url, { method: "GET" }, (res) => {
+  console.log(res.headers);
+  console.log(res.statusCode);
+  //set the encoding
+  res.setEncoding("utf-8");
+
+  res.on("data", (data) => console.log("some data" + data));
+});
+console.log(req.getHeaders());
+req.end(); // must call it to actually send the request
+```
+
+#### Aborting a request
+
+It is not easy to do (Complicated). We can send an "`AbortSignal`" to stop the client to stop processing the request but this is cannot limit the server from continue to service the request
+
+#### Servicing an HTTP request
+
+Create a server using **`http.createServer()`**
+* It must "listen" on a port: `server.listen(8080, () =>  console.log("Actually listening.."));`
+	* A callback can be attached to the "listen" event (i.e callback is invoked once it starts listening)
+	* We end a response too with the **end i.e `.end()`** event
+
+A Node server receiving *requests* handles them in the following way:
+1. An **`.on("request")`** callback is fired when a request is received
+	* This event's callback receives a `request` ***and*** a `response` object as the arguments
+2. Here too, the entire data is not parsed in one go but *buffered* via ***streams***
+	* Uses the **`.on("data")`** event to send chunks of data to the callback
+	* Node **does not** collect the entire request body under the hood before firing the `'request'` callback
+3. In this event's callback, Node can read the entire request data
+	* Under the hood, it has read multiple socket connection messages and collected the request body until it received the request end signal
+
+```js
+const http = require("node:http");
+
+const server = http.createServer();
+
+server.on("request", (req, res) => {
+  // We do not send a request body with standard GET
+  // However, we can view the data sent via POST/PATCH/PUT/DELETE
+  req.on("data", (data) => {
+    console.log("request data:", data.toString());
+  });
+
+  res.statusCode = 200;
+  res.setHeader("content-type", "text/plain");
+  res.write("hello world" + req.url);
+  res.end();
+});
+
+console.log("Before listening");
+server.listen(8080, () => console.log("Actually listening.."));
+console.log("After listening");
+```
+```bash
+# Sample client curls w/ server response:
+➜  node-course-content git:(main) ✗ curl -X POST http://localhost:8080 \
+  -d "name=Alice&age=30"
+hello world/%     
+
+➜  node-course-content git:(main) ✗ curl -X POST http://localhost:8080 \
+  --data-binary '{"hello":"world"}'
+hello world/%     
+```
+```bash
+# Server logs
+Before listening
+After listening
+Actually listening..
+request data: {"hello":"world"}
+request data: name=Alice&age=30
+^C
+```
+
+**Note**: Here is how we can use an explicit **`http.Agent`** instead of the *global* one! We can configure it, even setting rate limits based on rules:
+```js
+const http = require("node:http");
+
+const myAgent = http.Agent({
+  keepAlive: true, // keep connections alive by sending keep alive messages
+  maxSockets: 1, // lets use one socket per host for testing
+  //change max sockets and see how much faster it gets
+});
+
+// ...
+
+const req = http.request(url, { agent: myAgent, method: "GET" }, (res) => {
+  //set the encoding
+  res.setEncoding("utf-8");
+  res.on("data", (data) => console.log("got response " + i));
+});
+
+// ...
+```
+
+### HTTPS
+
+HTTPS is HTTP that is **secure**!
+* HTTP is not secure. How? The data exchange happens in plain-text i.e request and response headers and bodies are not encrypted so any MITM attacker can read the data in-transit, modify, and send it across!
+* HTTPS ***encrypts the payload***. How? It uses a protocol called **Transport Layer Security (TLS)**
+* The old name & version for TLS is SSL (Secure Socket Layer)
+
+Just like HTTP, Node implements HTTPS on *both* the client and the server
+
+#### Cryptography in HTTPS
+
+There are two main types of keys:
+1. **Symmetric**: Both client and server have the *same key*
+	* *Benefits*: Faster encryption/decryption (Do not need to get additional keys from the client/server)
+	* *Drawback*: No easy way to exchange keys securely between client and server initially. Hence, this is not really used to authenticate client and servers
+	* Ex: AES encryption
+2. **Asymmetric**: Client and server have *different keys*, usually known as a *private* and a *public* key
+	* *Drawback*: Slower to decrypt payloads since you need both keys
+	* *Benefits*: Better way to authenticate a client and server (mainly just the server from the client)
+	* Ex: RSA, Diffie-Hellman
+
+**Important to note**:
+* The ***server holds the private key*** and ***passes the public key to the clients*** (Will learn how)
+	* The Private key is *never shared*!
+	* Public key can be *generated from the Private key*
+	* Private key **cannot** be generated back from the Public
+
+You can use `open-ssl` on Mac/BSD/Linux to create private keys (and generate public keys from them)
+
+```
+SERVER (Private)                                       CLIENT (Public)
++------------------------------------+
+|  [ Private Key ]  (NEVER shared!)  |
+|         │                          |
+|    (One-Way math)                  |
+|         ▼                          |
+|  [ Public Key  ] ──────────────────┼───────────────> [ Public Key ]
++------------------------------------+                 (Shared freely)
+```
+
+Proofs:
+* Encrypting a payload with the *Public key*: ONLY the owner of the Private key can decrypt it
+* Encrypting a payload with the *Private key*:  ONLY the owner of the Public key can decrypt it!
+
+**Proving server authenticity using Certificates**
+* TLS provides *certificates* to prove a server's authenticity to the client. But, how can we prove authenticity?
+	1. Server sends a **Certificate Signing Request (CSR)** *(there exist a few certificate authorities globally which have servers)* containing its "Public key" and "Domain name" to a Certificate Authority (CA) which puts the Public key in a "**certificate**" (Standard format for it is called `x509`). It contains other metadata like website name
+	2. The **CA signs the server's certificate using the CA's private key** 
+* How can we trust the server's certificate on the client-side? *(A MITM attack can provide it some other certificate and some other (malicious) content when connection is accepted)*
+	* *Solution*: 
+		* *Important point*: We can **further verify** a CA from another CA using the former CA's public key!
+		* Every machine, including the client's, has a **Root CA Pre-installed in OS / Browser Trust Store**
+		* We create a "**Trust chain**": The client verifies the signature on the server certificate using the Intermediate CA's public key, and verifies the Intermediate CA using the Root CA's public key already saved on the device. Since, it was all finally verifiable from the Root CA, the client believes in the authenticity of the server!
+
+Flow: 
+`Root CA (Self-signed, trusted by OS)` ---> signs `Intermediate CA` ---> signs `Server / Leaf Certificate`
+
+```
+1. CERTIFICATE ISSUANCE (One-Time Setup)
+
+  [ Server ] ──── Sends Public Key + Domain Info ────> [ Certificate Authority (CA) ]
+                                                                   │
+                                                                   │ Signs using CA Private Key
+                                                                   ▼
+                                                       [ Server Certificate (x509) ]
+                                                       ├─ Server Public Key
+                                                       ├─ Domain (e.g., site.com)
+                                                       └─ CA Digital Signature
+
+
+2. CLIENT VERIFICATION (During TLS Handshake)
+
+  [ Server ] ──────────── Sends Certificate ───────────> [ Client / Browser ]
+                                                                   │
+                                                                   │ Checks CA Signature against
+                                                                   ▼
+                                                       [ OS / Browser Trust Store ]
+                                                       (Pre-installed CA Public Keys)
+                                                                   │
+                                                                   ▼
+                                                        [ Verified & Authenticated ]
+```
+
+"Chain of trust" visualization:
+```
+1. THE CHAIN OF TRUST (Top to Bottom)
+
+   [ Root CA ]              <── Built into your computer / phone by default
+        │
+        │ signs
+        ▼
+   [ Intermediate CA ]      <── Sent by the server to help prove its identity
+        │
+        │ signs
+        ▼
+   [ Server Certificate ]   <── Sent by the server (e.g., google.com)
+
+
+2. HOW YOUR BROWSER CHECKS IT (Bottom to Top)
+
+   1. Check Server:       "Who signed you?"         ──> "The Intermediate CA did."
+   2. Check Intermediate: "Who signed you?"         ──> "The Root CA did."
+   3. Check Root:         "Do I know the Root CA?"  ──> "Yes, it's saved on my device!"
+                                                              │
+                                                              ▼
+                                                     [ CONNECTION SECURED 🔒 ]
+```
+
+Note: **Self-Signed Certificates**: Only used for *local testing* or *local development*
+* If a server signs its own certificate using its *own private key (Not a CA's private key)*, it is called a **self-signed certificate**. *Browsers on the client* will flag this with a severe security warning because the signing key does not trace back to any trusted Root CA in the client's store. Only **Root CAs** create trusted self-signed certificates, which come pre-installed in your operating system or browser
+
+#### How TLS works
+
+TLS encrypts and secures HTTP requests and response with a **key**
+* It is a *single, shared key* on both the sides (client and server)
+	* Why? *Faster* to encrypt and decrypt each HTTP payload using a symmetric key
+* However, it needs the certificate (public/private key) to *first securely exchange this key* between the client and server. **TLS's 3-way handshake to establish a secure connection**:
+	1. Client connects to the Server
+	2. Server sends the certificate (Essentially the "public key")
+		* The certificate is authenticated (Using the "Trust chain")
+	3. Once authenticated, the *client generates a new key (the single, symmetric key)*, and sends it to the server
+		* How is this key not perceptible to the MITM attack? ***The key was generated and encrypted by the server's public key! Only the server's private key (i.e only the server) can decrypt it!***
+* Once this handshake is complete, further HTTP communication takes place using the symmetric (exchanged) key encryption
+
+```
+Client                                                        Server
+  │                                                             │
+  │── 1. Hello (Initiate handshake) ───────────────────────────>│
+  │                                                             │
+  │<─ 2. Certificate (Contains Server's Public Key) ────────────│
+  │                                                             │
+  │   • Verifies Certificate                                    │
+  │   • Generates new Symmetric Key                             │
+  │   • Encrypts Symmetric Key using Server's Public Key        │
+  │                                                             │
+  │── 3. Sends Encrypted Symmetric Key ────────────────────────>│
+  │                                                             │
+  │                                     • Decrypts Key using    │
+  │                                       Server's Private Key  │
+  │                                                             │
+  │═════════════════════════════════════════════════════════════│
+  │             BOTH SHARE THE SAME SYMMETRIC KEY               │
+  │<─────────────── Encrypted HTTP Data (AES) ─────────────────>│
+```
+
+This is how TLS 1.0 encrypted the symmetric key. It is known as the **RSA public-private key algorithm**. However, modern TLS version 1.2 and 1.3 use *Diffie-Hellman*
+
+#### A flaw in earlier TLS versions
+
+RSA algorithm works fine and mathematically correct BUT, there is a way in which the TLS encryption can be rendered useless by a hack:
+1. MITM attacker stores all the encrypted requests and responses over time (Does nothing with it!)
+2. Someday, the server gets hacked and its *Private key* is leaked!
+3. The attacker can go back to the stored requests and responses and decrypt them using the stolen key: He has access to all the contents of the correspondence between client and server he had stored
+
+```
+PAST: RECORDING TRAFFIC
+
+[ Client ] ════════ Encrypted Data (RSA) ════════> [ Server ]
+                            │
+                            ▼ (Intercepts & saves)
+                   [ Attacker's Storage ]
+                   (Data is unreadable 🔒)
+
+
+==============================================================
+
+
+FUTURE: SERVER COMPROMISED
+
+[ Server ] ──────── Stolen Private Key ─────────> [ Attacker ]
+                                                        │
+                                                        │ Uses Private Key
+                                                        ▼
+[ Attacker's Storage ] ──────────────────────> [ ALL PAST DATA DECRYPTED 🔓 ]
+(Years of recorded traffic)
+```
+
+**Fix**: We need an **ephemeral key** i.e a key that keeps changing, avoiding the above attack scenario
+* Enter the "**Diffie hellman**" algorithm
+* Used by **`TLS 1.2+`**
+
+```
+1. THE EXCHANGE (Keys Calculated Independently)
+
+Client                                                  Server
+  │                                                       │
+  ├─ Generates Temporary Secret (a)                       ├─ Generates Temporary Secret (b)
+  │                                                       │
+  │── Sends Public Math (A) ─────────────────────────────>│
+  │<───────────────────────────── Sends Public Math (B) ──┤
+  │                                                       │
+  ▼ Combines (Secret a + Public B)                        ▼ Combines (Secret b + Public A)
+[ Shared Session Key ]                                  [ Shared Session Key ]
+  │                                                       │
+  ▼                                                       ▼
+(Deletes Secret a immediately)                          (Deletes Secret b immediately)
+
+
+=============================================================================
+
+2. WHY IT CANNOT BE HACKED LATER (Forward Secrecy)
+
+• The Session Key is NEVER sent over the wire.
+• The temporary secrets are discarded from memory immediately after generation.
+• Even if the server's long-term master key is stolen years later, the past 
+  session keys cannot be recalculated because the temporary secrets no longer exist.
+```
+
+#### Node HTTPS
+
+* Increased server costs
+* Overhead during connection establishment but, secures communication between clients and servers
+* Enabled by the **`https`** module. **Note**: HTTP v2 mandates that the server runs on HTTPS for it to work, for security
+
+**Client side HTTPS** set up is the same as HTTP set up (*No-difference*). Example:
+```js
+const http = require("node:https");
+const req = http.request("https://example.com", { method: "GET" });
+
+req.on("response", (res) => {
+  console.log(res.headers);
+  console.log(res.statusCode);
+  //set the encoding
+  res.setEncoding("utf-8");
+  res.on("data", (data) => console.log("some data" + data));
+});
+
+req.end(); // must call it to actually send the request
+let x = req.getHeaders();
+console.log(x);
+```
+
+**Client side HTTPS** set up has some differences: We need to provide a certificate (public key) and private key from the server's local File System for configuration of HTTPS on the server (`createServer` options). Example:
+```js
+const https = require("node:https");
+const fs = require("fs");
+
+// Define certificate and private key
+//Remember we can't do TLS without those two
+//Private key for signing
+//certificate for the client to verify us (it has the public key)
+
+/* you can generate private key and certificate
+//create private key 
+openssl genrsa -out private-key.pem 2048
+
+//create certificate and self-sign it with the private key
+openssl req -new -x509 -key private-key.pem -out certificate.pem -days 365
+//we are reading them synchronously!
+*/
+
+const options = {
+  key: fs.readFileSync("private-key.pem"),
+  cert: fs.readFileSync("certificate.pem"),
+};
+
+// Create an HTTPS server
+const server = https.createServer(options, (req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("Hello , on HTTPS!\n");
+});
+
+// Start the server
+server.listen(8443, () => {
+  console.log(`HTTPS server is running on https://localhost:8443`);
+});
+
+// NOTE: During local testing, sending requests to this server will error out UNLESS:
+// 1. We disable verification because our cert is not trusted: 
+//    [curl https://localhost:8443 --insecure] (OR)
+// 2. Add it to the cert store
+```
+
+### DNS
+
+*Domain Name System* (DNS)
+
+Why DNS?
+* People cannot remember IPs
+* People can remember names and IPs can change while name remains the same!
+	* Helps with load balancing and serving clients from the nearest IP!
+
+DNS works in Node in the same way others:
+1. DNS resolution
+2. TLDs and Authoritative Name Servers, ...
+
+Node (Specifically the *Libuv running on the OS*) does the DNS resolution under the hood whenever we make network calls:
+* Libuv's DNS utility picks up a thread from the Libuv **Thread Pool**
+* This thread is ***blocked*** until DNS resolved while the Node main thread is unblocked (Similar to File I/O threads)
+
+We can explicitly use the **`'dns'`** built-in module to perform checks. However, it is rarely, if never, needed!
+
+```
+1. HOW NODE.JS RESOLVES DNS UNDER THE HOOD (dns.lookup / http.get)
+
+[ Main Event Loop ] (JavaScript Thread)
+       │
+       │ 1. http.get("example.com")
+       │    (Delegates DNS task to prevent freezing the loop)
+       ▼
+[ Libuv Thread Pool ]
+   └─ [ Worker Thread ] ── (Blocks on OS getaddrinfo) ──> [ OS / DNS Server ]
+                                                                 │
+                                                                 │ Resolves IP
+                                                                 ▼
+   ┌─ [ Worker Thread ] <── Returns IP (e.g. 93.184.216.34) ─────┘
+   │
+   │ 2. Fires callback back to Event Loop
+   ▼
+[ Main Event Loop ] ──> Opens TCP socket to resolved IP
+```
+
+### TCP
+
+### UDP
+
+### Node Streams
+
+### Process vs Thread
+
+### Worker threads
+
+### Child Process & Cluster

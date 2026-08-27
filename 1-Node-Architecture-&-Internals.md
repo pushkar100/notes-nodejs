@@ -4,6 +4,8 @@
 
 This is what is covered in this [NodeJS Internals course](https://www.udemy.com/course/nodejs-internals-and-architecture) 
 
+Original codebase for course: https://github.com/hnasr/node-course-content
+
 ### Architecture
 
 There are two important pieces to NodeJS architecture:
@@ -3572,7 +3574,7 @@ Node (Specifically the *Libuv running on the OS*) does the DNS resolution under 
 * Libuv's DNS utility picks up a thread from the Libuv **Thread Pool**
 * This thread is ***blocked*** until DNS resolved while the Node main thread is unblocked (Similar to File I/O threads)
 
-We can explicitly use the **`'dns'`** built-in module to perform checks. However, it is rarely, if never, needed!
+We can explicitly use the **`'dns'`** built-in module to perform checks. However, it is rarely, if ever, needed!
 
 ```
 1. HOW NODE.JS RESOLVES DNS UNDER THE HOOD (dns.lookup / http.get)
@@ -3596,11 +3598,621 @@ We can explicitly use the **`'dns'`** built-in module to perform checks. However
 
 ### TCP
 
+Stands for **Transmission Control Protocol**
+- It is a Layer 4 (Transport layer) protocol
+- It ***connects processes in a host using ports***
+- It is ordered and each "segment" (data sent in one transmission) receives an acnowledgement
+	- This is why most application level protocols use TCP (Ex: HTTP, HTTPS, SSH, ...)
+	- Only DNS and WebRTC among the popular protocols use UDP
+
+TCP means:
+1. ***Reliable connection***: HTTP(S), DB connection protocols, bi-directional and full-duplex WebSocket connections all sit on top of TCP 
+2. ***3-way connection handshake***: TCP first needs to establish a connection, and exchange "start numbers" for ordering "segments" called `SYN` numbers, before sending actual data
+	* A to B: `SYN`
+	* B to A: `ACK` (acknowledgement) + `SYN`
+	* A to B: `ACK` (and then the data exchange starts)
+3. ***Source Host&IP + Destination Host&IP***: These are the 4 properties from both systems together that are needed to establish a connection. In practice, you only specify the Destination Host & IP as the local one is known by your OS. 
+
+TCP itself is built on a socket connection i.e a TCP socket connection. Since the protocol is so important, it is all *written in the OS* (performance reasons): So, while the TCP socket is all being set up, ideally in the IDLE-PREPARE phase and POLL phase, **Node is waiting for the connection to be established: So, the callbacks are I/O and the events as well as their callbacks executed in the *Poll phase***
+
+Default TCP ports used:
+* HTTP: `80`
+* HTTPS: `443`
+
+***Note***: TCP connection is also a ***socket connection*** i.e it establishes connection to a host and a port and maintains the connection via **File Descriptors**
+
+TCP transmission is a **"stream of segments"**: The data transmission happens in parts (so that it can be acknowledged, retried, etc to ***maintain order***). A segment is **not** a message as the message is something that we can make sense of as a whole (Like an HTTP request header & body). Segment just wraps a part or the whole of a message and transfers to the other Host. Segment sizes can be big or small based on the available Network bandwidth ('Maximum Segment Size (MSS)')
+
+TCP 3-Way Handshake illustration:
+```
+Client                                                        Server
+  │                                                             │
+  │═══════════════ 1. CONNECTION (3-Way Handshake) ═════════════│
+  │                                                             │
+  │── [SYN] ───────────────────────────────────────────────────>│  (Let's connect)
+  │<─ [SYN + ACK] ──────────────────────────────────────────────│  (Ready, let's connect)
+  │── [ACK] ───────────────────────────────────────────────────>│  (Confirmed)
+  │                                                             │
+  │═══════════════ 2. DATA TRANSMISSION (With ACKs) ════════════│
+  │                           ...                               │
+```
+
+TCP message passing illustration:
+```
+Client                                                        Server
+  │═══════════════ 2. DATA TRANSMISSION (With ACKs) ════════════│
+  │                                                             │
+  │── [Data: Packet 1 (Seq 1..100)] ───────────────────────────>│  (Sends bytes 1-100)
+  │<─ [ACK 101] ────────────────────────────────────────────────│  (Received up to 100, send 101)
+  │                                                             │
+  │── [Data: Packet 2 (Seq 101..200)] ─────────────────────────>│  (Sends bytes 101-200)
+  │<─ [ACK 201] ────────────────────────────────────────────────│  (Received up to 200, send 201)
+  │                                                             │
+```
+
+TCP connection termination: **4-way handshake**:
+* From A to B: `FIN` to *terminate* connection
+* B to A: `ACK`
+* B to A: `FIN`
+* A to B: `ACK`
+```
+Client                                                        Server
+  │═══════════════ 3. TERMINATION (4-Way Teardown) ═════════════│
+  │                                                             │
+  │── [FIN] ───────────────────────────────────────────────────>│  (Client: I'm done sending)
+  │<─ [ACK] ────────────────────────────────────────────────────│  (Server: Understood)
+  │<─ [FIN] ────────────────────────────────────────────────────│  (Server: I'm done too)
+  │── [ACK] ───────────────────────────────────────────────────>│  (Client: Closed)
+  ▼                                                             ▼
+```
+
+TCP *benefits*:
+* Ordered/Reliable communication (No corruption, retry segments)
+* Has ***Flow and Congestion control*** at the lower layers built-in (Unlike UDP)
+
+TCP *cons*:
+* Connection overhead! (Need to perform the 3-way handshake)
+* High latency for certain workloads
+* Has **Head of Line blocking** at Layer 4: TCP has only one "stream" in which the segments are sent. However, if multiple HTTP requests are sent at the same time and an underlying TCP segment is lost then we must wait for that segment to be retransmitted and acknowledged. This means that every other concurrent HTTP request's streams are blocked even though they did not suffer losses. **QUIC (HTTP/3)** *fixes this by providing different streams to different HTTP requests within TCP (It is a protocol that sits below HTTP and on top of TCP*
+
+Node TCP ***client*** connection example:
+```js
+const net = require("net");
+//create a tcp connection to example.com (this does DNS internally)
+//we can do wireshark/tcp dump to see the network
+const connection = net.createConnection({ host: "example.com", port: 80 });
+
+connection.on("connect", () => {
+  console.log(
+    "connected! 3 way handshake done we got a full fledged connection",
+  );
+  console.log(connection.localAddress + " + " + connection.localPort);
+
+  //we can send something to the socket
+  //the new lines to signify the end of the request
+  connection.write("GET / HTTP/1.1\nHost:www.example.com\n\n");
+});
+
+connection.on("data", (data) =>
+  console.log("\n---- data ----\n", data.toString(), "\n---- end data ----\n"),
+);
+```
+```bash
+# output
+connected! 3 way handshake done we got a full fledged connection
+192.168.29.159 + 55304
+
+---- data ----
+ HTTP/1.1 200 OK
+Date: Wed, 19 Aug 2026 17:07:34 GMT
+Content-Type: text/html
+Transfer-Encoding: chunked
+Connection: keep-alive
+Server: cloudflare
+Last-Modified: Tue, 18 Aug 2026 20:06:42 GMT
+Allow: GET, HEAD
+Accept-Ranges: bytes
+Age: 9050
+cf-cache-status: HIT
+CF-RAY: a2dac15d7b369a7d-NAG
+
+22f
+<!doctype html><html lang="en"><head><title>Example Domain</title><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{background:#eee;width:60vw;margin:15vh auto;font-family:system-ui,sans-serif}h1{font-size:1.5em}div{opacity:0.8}a:link,a:visited{color:#348}</style></head><body><div><h1>Example Domain</h1><p>This domain is for use in documentation examples without needing permission. Avoid use in operations.</p><p><a href="https://iana.org/domains/example">Learn more</a></p></div></body></html>
+
+0
+
+ 
+---- end data ----
+
+^C
+```
+
+Node TCP ***server*** connection example:
+```js
+const net = require("net");
+
+console.log("Before server");
+server = net.createServer(() => {});
+console.log("Before Bind");
+
+//this requires DNS which requires the event loop
+server.listen(8080, "127.0.0.1");
+
+server.on("listening", () => console.log("server created on loopback v4."));
+
+server.on("connection", (connection) => {
+  console.log(`new connection! ${connection.remotePort}`);
+  //wire the data event
+  connection.on("data", (data) =>
+    console.log(`got new data` + data.toString()),
+  );
+});
+
+//if you try to connect before the initial phase completes you will fail
+console.log("After initial phase");
+```
+```bash
+# output
+
+# Terminal 1
+181-tcp-server.js
+Before server
+Before Bind
+After initial phase
+server created on loopback v4.
+new connection! 55312
+got new dataGET / HTTP/1.1
+Host: 127.0.0.1:8080
+User-Agent: curl/8.7.1
+Accept: */*
+
+^C
+
+# Terminal 2 (Two send a request while the server is running)
+> curl 127.0.0.1:8080
+```
+
 ### UDP
+
+UDP stands for **User Datagram Protocol**
+
+* It is also a *Layer 4* protocol like TCP
+* It is a simple messaging protocol which does not require prior communication setup, unlike the TCP handshake
+
+Use cases:
+1. Video streaming
+2. DNS
+3. VPN
+4. WebRTC
+
+Basically, UDP is useful in cases where certain (A) temporary drops / corruption in communication and (B) Out of order messages are acceptable, especially in real-time applications!
+
+Like TCP, the UDP communication requires a `Source IP + Port` & `Destination IP + Port` combination to work
+
+*Difference between TCP and UDP data*: 
+* TCP sends "segments" which are chunks of broken down original data. In UDP, we send the *whole message* as is
+* The datagram headers are minimal to keep the size small
+* UDP uses less bandwidth
+* UDP is *low latency* (No handshake, no acknowledgements)
+* Since there are *no acknowledgements* and *messages can arrive out-of-order*, there is **no state** that needs to be maintained on the server and client for tracking individual messages' order / receipt
+
+```
+Sender (Client)                                          Receiver (Server)
+  │                                                              │
+  │── [Datagram 1] ─────────────────────────────────────────────>│  (Received)
+  │                                                              │
+  │── [Datagram 2] ────────────X (Dropped on wire)               │  (Lost - No retransmit)
+  │                                                              │
+  │── [Datagram 3] ─────────────────────────────────────────────>│  (Received)
+  │                                                              │
+  │── [Datagram 4] ──────┐                                       │
+  │── [Datagram 5] ──────┼──────────────────────────────────────>│  (Arrives 1st: Out-of-order)
+  │                      └──────────────────────────────────────>│  (Arrives 2nd)
+  ▼                                                              ▼
+```
+
+NodeJS UDP:
+1. Uses the `dgram` module: Binds Source IP and Port. "Send" takes the Destination IP and Port
+2. Client needs to connect to a particular server, Server can accept incoming message from any client
+
+***Server***:
+```js
+const dgram = require('dgram');
+const { isTypedArray } = require('util/types');
+const client = dgram.createSocket('udp4');
+
+client.on('message', (msg, rinfo) => {
+  console.log(`client got: ${msg} from ${rinfo.address}:${rinfo.port}`);
+});
+//this automatically binds to a random port, (can't send anything otherwise)
+client.send("hello server", 3333, "127.0.0.1")
+
+//optionally bind to a source port of your choosing
+//if you don't do that, kernel will pick one for you
+//client.bind(55555) 
+
+//technically if you know the clients bind source port anyone can send stuff to it ! 
+//try it
+////echo "Hello UDP" | nc -u 127.0.0.1 randomport
+client.on("error", (err) => console.log(err) )
+//a bind was successful! 
+client.on('listening', () => {
+  const address = client.address();
+  //this will keep reading
+  console.log(`client listening ${address.address}:${address.port}`);
+});
+```
+
+***Client***:
+```js
+const dgram = require('dgram');
+const { isTypedArray } = require('util/types');
+const client = dgram.createSocket('udp4');
+
+client.on('message', (msg, rinfo) => {
+  console.log(`client got: ${msg} from ${rinfo.address}:${rinfo.port}`);
+});
+//this automatically binds to a random port, (can't send anything otherwise)
+client.send("hello server", 3333, "127.0.0.1")
+
+//optionally bind to a source port of your choosing
+//if you don't do that, kernel will pick one for you
+//client.bind(55555) 
+
+//technically if you know the clients bind source port anyone can send stuff to it ! 
+//try it
+////echo "Hello UDP" | nc -u 127.0.0.1 randomport
+client.on("error", (err) => console.log(err) )
+//a bind was successful! 
+client.on('listening', () => {
+  const address = client.address();
+  //this will keep reading
+  console.log(`client listening ${address.address}:${address.port}`);
+});
+```
+
+Sample output:
+```bash
+➜  node-course-content git:(main) ✗ node 19-udp/190-UDP-Server.js
+server listening 0.0.0.0:3333
+server got: hello server from 127.0.0.1:49240
+```
+```bash
+➜  node-course-content git:(main) ✗ node 19-udp/191-UDP-Client.js
+client listening 0.0.0.0:49240
+client got: hello client! from 127.0.0.1:3333
+```
 
 ### Node Streams
 
+**Streams** in Node are ***an abstraction***!
+
+***What is a stream?***
+* Imagine you have a large file or a large N/W request or response to parse
+* It is not possible to transfer all the data in one go - Too much memory, bandwidth, etc! 
+	* We create ***backpressure*** on the the *producer* (writer) side
+	* It will wait for the *consumer* (reader) to consume data from its side first before filling up the queue
+	* This is done by using **fixed queues (buffers)**
+		* The writer writes to the queue and if there is a slow consumer, it waits before writing more data to it
+		* The reader reads from the queue and when you read it from there, that piece of data is removed from the queue 
+		* This mechanism is known as a **stream** because you are constantly getting chunks of data i.e data is trickling through instead of being available all at once
+		* There is a configuration call **`highWatermark`** for the buffer (Usually `64kb` of buffer space) that enables us to hint to a producer that it needs to stop producing consumer can read it i.e lower the rate of write
+		* The `highWatermark` is usually a little less than the actual max size of the queue
+
+***Why streams?***
+* Consumer cannot process the data fast enough!
+
+Streams exist all over NodeJS, mainly in:
+1. Reading/Writing to *files*
+2. Reading/Writing to *sockets*
+3. Gzip / Crypto
+
+***How are streams implemented?***
+* At the OS level, we have flow control (Ex: TCP), Kernel has page cache. Even Kafka solved it with long polling
+* Hence, Node takes all the underlying mechanisms for *backpressure* and gives us something known as *Streams*.
+
+```
+STATE 1: NORMAL FLOW (Buffer has space)
+
+  [ Fast Producer ] ──── chunk 1 ────> [  BUFFER  ] ──── chunk 1 ────> [ Consumer ]
+    (e.g., File)                       [  _ _ _   ]                      (Processing)
+                                       (Under 64KB)
+
+
+==================================================================================
+
+
+STATE 2: BACKPRESSURE TRIGGERED (Buffer fills up)
+
+  [ Fast Producer ] ──── chunk 4 ────> [  BUFFER  ]                      [ Slow Consumer ]
+         │                             [  ■ ■ ■   ]                             │
+         │                             (FULL: 64KB)                             │
+         │                                   │                                  │
+         │ <── 1. write() returns false ─────┘                                  │
+         │        (Signal: "Stop sending!")                                     │
+         ▼                                                                      │
+     [ PAUSED ]                                2. Reads chunk 1 (slowly) ──────>│
+         │                                   │
+         │                                   ▼
+         │                             [  BUFFER  ]
+         │                             [  _ ■ ■   ] (Space cleared)
+         │                                   │
+         │ <── 3. Emits 'drain' event ───────┘
+         │        (Signal: "Resume sending!")
+         ▼
+    [ RESUMES ] ──── chunk 5 ────────> [  BUFFER  ]
+```
+
+Node streams:
+1. ***Readable streams***: Reads from an underlying source (connection / disk / request)
+	* Node internally calls `__read()` from the OS (Ex: epoll in Linux) and places the content in the buffer
+	* When the consumer (Node app) wants to read from the stream, it is done so via **`read()`**
+2. ***Writable streams***: Writes to an underlying source (connection / disk / response)
+	* Node calls `write()` to a stream (Ex: client request / server response) and places  content in the buffer
+		* *Important!*: `write()` gets back a boolean. If `true`, it means that the stream is not full. If `false` it means that we hit the `highWatermark` and must stop. If a respectful producer, it will stop and wait for a **`drain()`** event to resume writing
+	* The OS checks the stream and internally calls `__write` (Ex: epoll in Linux) to perform the actual write
+	* We call **`end()`** to indicate that we are done writing to the stream
+
+Since it is all involving I/O (Ex: usage of Libuv's epoll) whether it be a N/W call or File I/O, it happens in the **poll phase** of the event loop
+
+***Note***: We can chain streams using `ReadableStream.pipe(WritableStream)`. This is very powerful but be careful as it is too much abstraction for too little code. Some streams can be both readable and writable: we call them **transformers**
+
+```
+1. READABLE STREAM (Pulling Data In)
+
+  [ Underlying Source: Socket / Disk ]
+                 │
+                 │ 1. Internal `_read()` pulls bytes from OS
+                 ▼
+      [ Readable Buffer ]  (highWaterMark)
+                 │
+                 │ 2. App consumes via `read()` or `'data'` event
+                 ▼
+         [ Node.js App ]
+
+
+2. WRITABLE STREAM (Pushing Data Out)
+
+         [ Node.js App ]
+                 │
+                 │ 1. App calls `write(chunk)`
+                 │    • returns true  ──> Buffer OK, keep writing
+                 │    • returns false ──> Buffer FULL, wait for 'drain'
+                 ▼
+      [ Writable Buffer ]  (highWaterMark)
+                 │
+                 │ 2. Internal `_write()` flushes bytes to OS
+                 ▼
+  [ Underlying Dest: Socket / Disk ] ─── App calls `end()` to close
+
+
+3. TRANSFORM / DUPLEX & PIPING
+
+  [ Readable Source ] ─── .pipe() ───> [ Transform Stream ] ─── .pipe() ───> [ Writable Dest ]
+                                       (Duplex: Modifies chunks,
+                                        e.g., zlib Gzip, Crypto)
+```
+
+Example: ***Sending an HTTP request and receiving a response***
+*   `res`  is a readable stream
+*   Each  `data`  event gives you one chunk
+*   The response may come in multiple chunks, especially for larger payloads
+```js
+const http = require("node:http");
+
+//request object is a writable stream
+const req = http.request("http://example.com", { method: "GET" });
+
+req.on("response", (res) => {
+  // the data events implicity calls read for us
+  // response object is a readeable stream
+  res.on("data", (data) => console.log("some data" + data));
+  // We could get the data in chunks (if big) or as a whole (if small enough). 
+  // Node may also decide to club different chunks together and provide it
+});
+
+req.end(); // no more data, we are done. wrap up
+// this doesn't mean "send" , some data might have already been sent
+// The request has been sent "as a whole" - this is what it means!
+```
+
+Example: ***Sending an HTTP request and reading the response ourselves***
+```js
+const http = require("node:https");
+
+//request object is a writable stream
+//large json
+const req = http.request(
+  "https://raw.githubusercontent.com/json-iterator/test-data/refs/heads/master/large-file.json",
+  { method: "GET" },
+);
+
+req.on("response", (res) => {
+  // We tell node that we want to read this ourselves..
+  // for that we attach a readable event
+  // this will be called everytime there is something to read
+  res.on("readable", () => {
+    let x = res.read();
+
+    if (x == null) return; //quit if its null
+
+    console.log("Chunk:", x.toString().length);
+  });
+
+  // Call also assign an end event
+  res.on("end", () => console.log("response fully read! "));
+});
+
+req.end(); //no more data, we are done. wrap up
+//this doesn't mean "send" , some data might have already been sent
+```
+```bash
+# output
+Chunk: 15824
+Chunk: 16384
+Chunk: 16384
+Chunk: 16378
+Chunk: 16383
+Chunk: 16384
+...
+...
+Chunk: 16366
+Chunk: 16384
+Chunk: 9499
+response fully read! 
+```
+
+Example: ***Sending an HTTP response from a server and handling it ourselves***
+```js
+const http = require("node:http");
+// override the highwater mark
+// default is 64K
+// run with default, send this request
+// head -c 10240000 /dev/zero | curl -X POST --data-binary http://192.168.7.179:8080
+// then run with the overriden hwm
+const server = http.createServer({ highWaterMark: 200_000 });
+//const server = http.createServer( );
+
+server.on("request", (req, res) => {
+  // default is 65536
+  // https://github.com/nodejs/node/blob/55c42bc6e5602e5a47fb774009cfe9289cb88e71/lib/_stream_readable.js#L45
+  console.log("req highWaterMark" + req.readableHighWaterMark);
+
+  // req is a readable stream on the server
+  // body is not read by default (can be large)
+  req.on("readable", () => {
+    function readChunk() {
+      //delay reading so we fill up the stream buffer.
+      let chunk = req.read();
+      if (chunk == null) return;
+      console.log("reading..." + chunk.toString().length);
+    }
+    //read every second so the _read is called
+    setTimeout(readChunk, 1000);
+  });
+
+  // req.on("data", data => {
+  // only executed when there is a body in the request
+  // like POST, headers are implicitly read and prepared for us
+  // by the http lib
+  //   console.log("reading request" + data.toString().length)
+  //  })
+
+  // res is a writable stream on the server
+  res.statusCode = 200;
+  res.setHeader("content-type", "text/plain");
+  res.write("hello world" + req.url);
+  res.end();
+});
+
+//send this request curl http://localhost:8080 -X POST -d "key1=value1"
+server.listen(8080, () => console.log("Actually listening.."));
+```
+```bash
+# Command in other terminal:
+head -c 10240000 ./bigfile.txt | curl -X POST --data-binary @- http://localhost:8080
+
+# Output in server terminal
+Actually listening..
+req highWaterMark200000
+reading...262144
+reading...262144
+reading...262144
+reading...262144
+...
+...
+reading...54944
+```
+
 ### Process vs Thread
+
+#### Process
+
+> A **process** is an active, executing **instance of a computer program** with its **own dedicated memory space** and **system resources allocated** by the operating system.
+
+```
++-------------------------------------------------------------+
+|                     PROCESS MEMORY SPACE                    |
++-------------------------------------------------------------+
+|  Stack          |  Local variables, function call frames    |
+|       ↓ (grows down)                                        |
+|                                                             |
+|       ↑ (grows up)                                          |
+|  Heap           |  Dynamic memory allocation (new, malloc)  |
++-------------------------------------------------------------+
+|  Data Segment   |  Global and static variables              |
++-------------------------------------------------------------+
+|  Text / Code    |  Compiled executable machine instructions |
++-------------------------------------------------------------+
+|  Context / PCB  |  PID, File Descriptors, CPU Registers     |
+|  Threads        |  >= 1 execution thread (main thread)      |
++-------------------------------------------------------------+
+```
+
+**Process Control Block (PCB)**
+* The OS kernel's master bookkeeping record (a data structure in kernel memory) for each process. Whenever the OS puts a process on hold, it saves the process's **CPU Context**, **State** (Ready, Running, Blocked), **Open File Descriptors / Sockets**, **Memory Bounds**, and **Priority** into its PCB
+
+How the ***OS kernel knows about a process***:
+
+**PID (Process ID)**
+* A unique integer assigned by the OS kernel to every running process (like an employee badge number or Aadhaar/Social Security number). The OS and other tools (`kill`, `top`, `ps`) use this number to target, monitor, or manage the process
+
+**Program Counter (PC)**
+* A dedicated hardware register inside the CPU that holds the **memory address of the very next instruction** to execute. Think of it as a **bookmark** in a recipe book: as the CPU finishes reading instruction 42, the PC immediately advances to point to instruction 43
+
+```
+CPU CORE                                         OS KERNEL
++-----------------------------+                  +--------------------------------+
+|  Program Counter (PC): 0x40 |                  |  PROCESS CONTROL BLOCK (PCB)   |
+|  Registers: [R1, R2, ...]   |                  |  • PID: 4812                   |
++-----------------------------+                  |  • Saved Context (PC, Regs)    |
+               │                                 |  • State: Running / Blocked    |
+               │ (Executes current instruction)  |  • Open File Descriptors       |
+               ▼                                 +--------------------------------+
++---------------------------------------------------------------------------------+
+|                                PROCESS MEMORY                                   |
+|                                                                                 |
+|  [ Stack ]       Functions, return addresses, and local variables (grows down)  |
+|        ↓                                                                        |
+|        ↑                                                                        |
+|  [ Heap ]        Dynamic allocations at runtime (`new`, `malloc`) (grows up)    |
+|  [ Data ]        Global and static variables                                    |
+|  [ Text / Code ] The compiled machine instructions being read by the PC         |
++---------------------------------------------------------------------------------+
+```
+
+#### Thread
+
+> A **thread** (short for execution thread) is the **smallest unit of CPU execution that an operating system can schedule**. A process can contain one or multiple threads running concurrently, **sharing the same memory and system resources**
+
+```
++-----------------------------------------------------------------+
+|                           PROCESS                               |
+|  [ Shared Code / Text ]   [ Shared Data / Globals ]   [ Heap ]  |
+|                                                                 |
+|  +--------------------+         +--------------------+          |
+|  |      THREAD 1      |         |      THREAD 2      |          |
+|  |  • Private Stack   |         |  • Private Stack   |          |
+|  |  • Registers & PC  |         |  • Registers & PC  |          |
+|  +--------------------+         +--------------------+          |
++-----------------------------------------------------------------+
+```
+
+* **Program Counter (PC) & Registers:** Each thread maintains its own set of CPU registers and a PC to track its unique execution point through the program instructions
+* **Private Stack:** Dedicated memory for local variables, function parameters, and return addresses specific to that thread's active function calls
+* **Shared Resources:** All threads within a process share the parent process's code segment, global data variables, heap memory, and open file descriptors or network sockets
+
+#### When are threads better than processes?
+
+***Prefer Threads When***:
+1. ***Shared In-Memory State***: Multiple workers need immediate read/write access to large datasets, in-memory caches, or game state without the overhead of serializing data across pipes or sockets
+2. ***Low Latency & High Concurrency***: ***Spawning and context-switching threads is significantly faster than processes*** because the OS does not have to swap memory page tables or flush the CPU Translation Lookaside Buffer (TLB)
+3. ***Minimal Memory Overhead***: Threads share the same virtual address space, consuming only a few kilobytes to megabytes for their private stack rather than duplicating the entire process footprint
+
+***Prefer Processes When***:
+* ***Crash Isolation:*** If a thread crashes (e.g., illegal memory access), the entire parent process terminates. With processes, one failing worker (e.g., a buggy Chrome tab or isolated microservice) does not crash the others
+* ***Security & Multi-Tenancy:*** Hard OS-level memory boundaries prevent untrusted code or separate user workloads from accessing each other's memory
+* ***Bypassing Single-Threaded Runtimes / GIL:*** In runtimes with a Global Interpreter Lock (like Python or Ruby) or single-threaded event loops (Node.js cluster mode), multi-processing is required to utilize multiple CPU cores effectively for CPU-bound tasks
 
 ### Worker threads
 
